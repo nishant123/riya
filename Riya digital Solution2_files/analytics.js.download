@@ -1,0 +1,764 @@
+/**
+ * Analytics
+ * Usage: <script src="https://example.com/js/analytics.js?pixel=<pixel>&source=<event_source_type>" async></script>
+ * 
+ * Parameters:
+ * - pixel: Required
+ * - source: Optional (event_source_type, default: website)
+ */
+
+(function() {
+    'use strict';
+
+    let isInIframe = false;
+    try {
+        isInIframe = window.self !== window.top;
+    } catch (e) {
+        isInIframe = true;
+    }
+    const UTM_PARAMS = Object.freeze(['utm_id', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content']);
+    const BOT_REGEX = /bot|crawler|spider|scraper/i;
+    const CONTEXT_REQUEST_TYPE = 'analytics:context:request';
+    const CONTEXT_RESPONSE_TYPE = 'analytics:context:response';
+    let parentUtmSnapshot = null;
+    const FIELD_ALIASES = {
+        customer_name: ['name', 'first_name', 'last_name', 'full_name'],
+        customer_email: ['email'],
+        customer_phone: ['phone', 'mobile', 'mobile_no', 'phone_no']
+    };
+
+    const MAP_FORM_FIELDS = Object.fromEntries(
+        Object.entries(FIELD_ALIASES).flatMap(([field, aliases]) =>
+            aliases.map(alias => [alias, field])
+        )
+    );
+
+    function generateUUID() {
+        if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+            return crypto.randomUUID();
+        }
+        
+        if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+            const bytes = new Uint8Array(16);
+            crypto.getRandomValues(bytes);
+            bytes[6] = (bytes[6] & 0x0f) | 0x40; // Version 4
+            bytes[8] = (bytes[8] & 0x3f) | 0x80; // Variant 10
+            
+            const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+            return [
+                hex.slice(0, 8),
+                hex.slice(8, 12),
+                hex.slice(12, 16),
+                hex.slice(16, 20),
+                hex.slice(20, 32)
+            ].join('-');
+        }
+        
+        const timestamp = Date.now().toString(36);
+        const randomPart = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+            const r = Math.random() * 16 | 0;
+            const v = c === 'x' ? r : (r & 0x3 | 0x8);
+            return v.toString(16);
+        });
+        return randomPart.slice(0, 23) + timestamp.slice(-5) + randomPart.slice(23);
+    }
+
+    function getOrSetId(storage, key, prefix) {
+        let id = storage.getItem(key);
+        if (!id) {
+            id = prefix + generateUUID();
+            storage.setItem(key, id);
+        }
+        return id;
+    }
+
+    function isBot() {
+        return BOT_REGEX.test(navigator.userAgent);
+    }
+
+    function isDoNotTrack() {
+        const dnt = navigator.doNotTrack || navigator.msDoNotTrack || window.doNotTrack;
+        return dnt === '1' || dnt === 'yes';
+    }
+
+    function getUTMParams() {
+        const params = {};
+        if (isInIframe) {
+            const iframeParams = new URLSearchParams(window.location.search);
+            for (const key of UTM_PARAMS) {
+                const parentValue = iframeParams.get(`parent_${key}`);
+                const iframeValue = iframeParams.get(key);
+                const value = parentValue || iframeValue;
+                if (value) params[key] = value;
+            }
+        } else {
+            const searchParams = new URLSearchParams(window.location.search);
+            for (const key of UTM_PARAMS) {
+                const value = searchParams.get(key);
+                if (value) params[key] = value;
+            }
+        }
+
+        if (isInIframe && parentUtmSnapshot) {
+            for (const key of UTM_PARAMS) {
+                if (!params[key] && parentUtmSnapshot[key]) {
+                    params[key] = parentUtmSnapshot[key];
+                }
+            }
+        }
+        
+        return params;
+    }
+
+    function getScriptInfo() {
+        let currentScript = document.currentScript;
+
+        if (!currentScript || !currentScript.src) {
+            const scripts = Array.from(document.getElementsByTagName('script'));
+            currentScript = scripts.reverse().find(s => s.src && s.src.includes('analytics.js')) || null;
+        }
+
+        if (!currentScript || !currentScript.src) {
+            return { params: {}, baseUrl: window.location.origin, originalSource: null, parentContext: null, sourceUrl: null };
+        }
+
+        const url = new URL(currentScript.src);
+        const params = Object.fromEntries(url.searchParams.entries());
+        const baseUrl = url.origin;
+        const originalSource = params.source || 'website';
+        
+        let parentContext = null;
+        let sourceUrl = null;
+
+        if (isInIframe) {
+            const iframeParams = new URLSearchParams(window.location.search);
+            let parentSource = iframeParams.get('parent_source_type');
+            let parentPixel = iframeParams.get('parent_pixel');
+            let parentPageTitle = iframeParams.get('parent_page_title');
+            sourceUrl = iframeParams.get('source_url');
+            
+            if (!parentSource || !parentPixel) {
+                try {
+                    const scripts = Array.from(document.getElementsByTagName('script'));
+                    const analyticsScript = scripts.find(s => s.src && s.src.includes('analytics.js'));
+                    if (analyticsScript) {
+                        const scriptUrl = new URL(analyticsScript.src);
+                        parentSource = parentSource || scriptUrl.searchParams.get('parent_source_type');
+                        parentPixel = parentPixel || scriptUrl.searchParams.get('parent_pixel');
+                        sourceUrl = sourceUrl || scriptUrl.searchParams.get('source_url');
+                        parentPageTitle = parentPageTitle || scriptUrl.searchParams.get('parent_page_title');
+                    }
+                } catch (e) {}
+            }
+            
+            if (parentSource && parentPixel) {
+                parentContext = {
+                    source_type: parentSource,
+                    pixel: parentPixel,
+                    source_url: sourceUrl,
+                    page_title: parentPageTitle
+                };
+                params.pixel = parentPixel;
+                params.source = parentSource;
+            } else if (parentPixel) {
+                params.pixel = parentPixel;
+            }
+        }
+
+        return { params, baseUrl, originalSource, parentContext, sourceUrl };
+    }
+
+    const scriptInfo = getScriptInfo();
+    const pixelKey = scriptInfo.params.pixel;
+    if (!pixelKey) return;
+
+    const config = {
+        pixel: pixelKey,
+        endpoint: scriptInfo.baseUrl + '/api/analytics/track',
+        eventSourceType: scriptInfo.params.source || 'website',
+        originalSourceType: scriptInfo.originalSource,
+        parentContext: scriptInfo.parentContext,
+        sourceUrl: scriptInfo.sourceUrl,
+        respectDNT: true
+    };
+    
+    // Make config properties mutable for iframe context updates
+    Object.defineProperty(config, 'eventSourceType', { writable: true, configurable: true });
+    Object.defineProperty(config, 'pixel', { writable: true, configurable: true });
+    Object.defineProperty(config, 'sourceUrl', { writable: true, configurable: true });
+    Object.defineProperty(config, 'parentContext', { writable: true, configurable: true });
+
+    const parentContextListeners = [];
+    let parentContextRequestAttempts = 0;
+    let parentContextRequestActive = false;
+
+    const sessionId = getOrSetId(sessionStorage, 'tracking_session_id', 'sess_');
+    const visitorId = getOrSetId(localStorage, 'tracking_visitor_id', 'visitor_');
+    
+    let cachedParentContext = undefined;
+
+    function buildParentContextPayload() {
+        return {
+            source_type: config.eventSourceType,
+            pixel: config.pixel,
+            source_url: config.sourceUrl || window.location.href,
+            page_title: encodeURIComponent(document.title),
+            referrer: document.referrer || '',
+            utm_params: getUTMParams()
+        };
+    }
+
+    function sendParentContext(targetWindow) {
+        if (!targetWindow || typeof targetWindow.postMessage !== 'function') return;
+        try {
+            targetWindow.postMessage({
+                type: CONTEXT_RESPONSE_TYPE,
+                context: buildParentContextPayload()
+            }, '*');
+        } catch (e) {}
+    }
+
+    function broadcastParentContextToIframes() {
+        if (isInIframe) return;
+        const iframes = document.querySelectorAll('iframe');
+        for (const iframe of iframes) {
+            try {
+                if (iframe.contentWindow) {
+                    sendParentContext(iframe.contentWindow);
+                }
+            } catch (e) {}
+        }
+    }
+
+    function startParentContextRequest() {
+        if (!isInIframe || cachedParentContext || parentContextRequestActive) return;
+        if (!window.parent || window.parent === window) return;
+
+        parentContextRequestActive = true;
+        parentContextRequestAttempts = 0;
+
+        const attempt = () => {
+            if (cachedParentContext || !parentContextRequestActive) {
+                parentContextRequestActive = false;
+                return;
+            }
+
+            if (parentContextRequestAttempts >= 5) {
+                parentContextRequestActive = false;
+                return;
+            }
+
+            parentContextRequestAttempts += 1;
+
+            try {
+                window.parent.postMessage({
+                    type: CONTEXT_REQUEST_TYPE,
+                    pixel: config.pixel,
+                    session_id: sessionId,
+                    source_url: config.sourceUrl || window.location.href
+                }, '*');
+            } catch (e) {}
+
+            setTimeout(attempt, 250 * parentContextRequestAttempts);
+        };
+
+        attempt();
+    }
+
+    function whenParentContextReady(callback, timeout = 1500) {
+        if (!isInIframe) {
+            callback(null);
+            return;
+        }
+
+        const immediateContext = getParentContext() || config.parentContext || cachedParentContext;
+        if (immediateContext) {
+            callback(immediateContext);
+            return;
+        }
+
+        parentContextListeners.push(callback);
+        startParentContextRequest();
+
+        if (timeout !== null) {
+            setTimeout(() => {
+                const index = parentContextListeners.indexOf(callback);
+                if (index !== -1) {
+                    parentContextListeners.splice(index, 1);
+                    callback(null);
+                }
+            }, timeout);
+        }
+    }
+
+    function applyParentContext(context) {
+        if (!context) return;
+
+        cachedParentContext = context;
+        config.parentContext = context;
+
+        if (context.source_type) {
+            config.eventSourceType = context.source_type;
+        }
+
+        if (context.pixel) {
+            config.pixel = context.pixel;
+        }
+
+        if (context.source_url) {
+            config.sourceUrl = context.source_url;
+        }
+
+        if (context.referrer) {
+            config.parentContext.referrer = context.referrer;
+        }
+
+        if (context.utm_params) {
+            parentUtmSnapshot = { ...context.utm_params };
+            config.parentContext.utm_params = { ...context.utm_params };
+        } else {
+            parentUtmSnapshot = null;
+        }
+
+        parentContextRequestActive = false;
+        parentContextRequestAttempts = 0;
+
+        const listeners = parentContextListeners.splice(0, parentContextListeners.length);
+        listeners.forEach(listener => {
+            try {
+                listener(context);
+            } catch {}
+        });
+    }
+
+    window.addEventListener('message', function(event) {
+        if (!event || !event.data) return;
+        const data = event.data;
+
+        if (data.type === CONTEXT_RESPONSE_TYPE && isInIframe) {
+            applyParentContext(data.context);
+        } else if (data.type === CONTEXT_REQUEST_TYPE && !isInIframe) {
+            sendParentContext(event.source);
+        }
+    });
+
+    function sendAnalyticsData(data) {
+        const payload = JSON.stringify(data);
+        // try {
+        //     const blob = new Blob([payload], { type: 'application/json' });
+        //     if (navigator.sendBeacon(config.endpoint, blob)) return true;
+        // } catch {}
+
+        fetch(config.endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+            keepalive: true
+        }).catch(() => {});
+    }
+
+    function prepareEventPayload(eventType, customUuid = null) {
+        const sourceUrl = config.sourceUrl || (window.location.origin + window.location.pathname);
+        let urlLink = window.location.href;
+        let visitedPage = window.location.pathname;
+        let pageTitle = document.title;
+        let iframeUrl = null;
+        let eventSourceType = config.eventSourceType;
+        let pixel = config.pixel;
+        
+        if (isInIframe) {
+            iframeUrl = window.location.href;
+            if (config.sourceUrl) {
+                urlLink = config.sourceUrl;
+                try {
+                    const parentUrl = new URL(config.sourceUrl);
+                    visitedPage = parentUrl.pathname;
+                } catch (e) {
+                    try {
+                        const match = config.sourceUrl.match(/^https?:\/\/[^\/]+(\/.*)?$/);
+                        if (match && match[1]) {
+                            visitedPage = match[1];
+                        }
+                    } catch {}
+                }
+            }
+            
+            if (config.parentContext) {
+                if (config.parentContext.page_title) {
+                    pageTitle = decodeURIComponent(config.parentContext.page_title);
+                }
+            }
+        }
+        
+        const payload = {
+            pixel: pixel,
+            event_type: eventType,
+            event_source_type: eventSourceType,
+            session_id: sessionId,
+            visitor_id: visitorId,
+            visited_page: visitedPage,
+            page_title: pageTitle,
+            url_link: urlLink,
+            referrer: document.referrer,
+            source_url: sourceUrl,
+            ...getUTMParams()
+        };
+
+        if (isInIframe && config.parentContext && config.parentContext.referrer) {
+            payload.referrer = config.parentContext.referrer;
+        }
+        
+        if (customUuid) {
+            payload.tracking_event_uuid = customUuid;
+        }
+        
+        if (iframeUrl) {
+            payload.iframe_url = iframeUrl;
+        }
+        
+        return payload;
+    }
+
+    // Page View Tracking
+    function trackPageView() {
+        if (isInIframe) return;
+        sendAnalyticsData(prepareEventPayload('visit'));
+    }
+
+    function getParentContext() {
+        if (!isInIframe) return null;
+        
+        if (cachedParentContext !== undefined) {
+            return cachedParentContext;
+        }
+        
+        const iframeParams = new URLSearchParams(window.location.search);
+        let parentSource = iframeParams.get('parent_source_type');
+        let parentPixel = iframeParams.get('parent_pixel');
+        let parentSourceUrl = iframeParams.get('source_url');
+        let parentPageTitle = iframeParams.get('parent_page_title');
+        let parentReferrer = iframeParams.get('parent_referrer');
+        
+        if (!parentSourceUrl && document.referrer) {
+            try {
+                const referrerUrl = new URL(document.referrer);
+                parentSourceUrl = document.referrer;
+            } catch (e) {}
+        }
+        
+        if (!parentSource || !parentPixel) {
+            try {
+                const scripts = Array.from(document.getElementsByTagName('script'));
+                const analyticsScript = scripts.find(s => s.src && s.src.includes('analytics.js'));
+                if (analyticsScript) {
+                    const scriptUrl = new URL(analyticsScript.src);
+                    parentSource = parentSource || scriptUrl.searchParams.get('parent_source_type');
+                    parentPixel = parentPixel || scriptUrl.searchParams.get('parent_pixel');
+                    parentSourceUrl = parentSourceUrl || scriptUrl.searchParams.get('source_url');
+                    parentPageTitle = parentPageTitle || scriptUrl.searchParams.get('parent_page_title');
+                    parentReferrer = parentReferrer || scriptUrl.searchParams.get('parent_referrer');
+                }
+            } catch (e) {}
+        }
+        
+        if (parentSource && parentPixel) {
+            const utmParams = {};
+            for (const key of UTM_PARAMS) {
+                const prefixedValue = iframeParams.get(`parent_${key}`);
+                if (prefixedValue) {
+                    utmParams[key] = prefixedValue;
+                }
+            }
+
+            cachedParentContext = {
+                source_type: parentSource,
+                pixel: parentPixel,
+                source_url: parentSourceUrl,
+                page_title: parentPageTitle,
+                referrer: parentReferrer
+            };
+
+            if (Object.keys(utmParams).length > 0) {
+                cachedParentContext.utm_params = { ...utmParams };
+                parentUtmSnapshot = { ...utmParams };
+            }
+
+            return cachedParentContext;
+        }
+        
+        // Cache null result to avoid repeated queries
+        cachedParentContext = null;
+        return null;
+    }
+
+    // Opt In Tracking
+    function trackOptIn(conversionType = 'lead', extra = {}) {
+        let optInUuid = null;
+        
+        // if (config.eventSourceType === 'checkout_page') {
+            optInUuid = generateUUID();
+            
+            const paymentForm = document.getElementById('paymentForm');
+            if (paymentForm) {
+                let uuidField = paymentForm.querySelector('input[name="tracking_event_uuid"]');
+                if (!uuidField) {
+                    uuidField = document.createElement('input');
+                    uuidField.type = 'hidden';
+                    uuidField.name = 'tracking_event_uuid';
+                    paymentForm.appendChild(uuidField);
+                }
+                uuidField.value = optInUuid;
+            }
+        // }
+        
+        const dispatchOptIn = (context) => {
+            const effectiveContext = context || getParentContext() || config.parentContext || cachedParentContext;
+            const payload = {
+                ...extra,
+                conversion_type: conversionType,
+                ...prepareEventPayload('opt_in', optInUuid),
+                conversion_source_type: config.originalSourceType
+            };
+
+            if (isInIframe) {
+                payload.is_iframe = true;
+
+                if (effectiveContext) {
+                    if (effectiveContext.source_type) {
+                        payload.embedded_in = effectiveContext.source_type;
+                        payload.event_source_type = effectiveContext.source_type;
+                    }
+                    if (effectiveContext.pixel) {
+                        payload.pixel = effectiveContext.pixel;
+                    }
+                    if (effectiveContext.source_url) {
+                        payload.source_url = effectiveContext.source_url;
+                        payload.url_link = effectiveContext.source_url;
+                    }
+                    if (effectiveContext.referrer) {
+                        payload.referrer = effectiveContext.referrer;
+                    }
+                }
+            }
+
+            sendAnalyticsData(payload);
+        };
+
+        if (isInIframe) {
+            whenParentContextReady(dispatchOptIn);
+        } else {
+            dispatchOptIn(null);
+        }
+        
+        return optInUuid;
+    }
+
+    function trackFormSubmission(form) {
+        const formData = new FormData(form);
+        const formDataObject = Object.fromEntries(formData.entries());
+        
+        // Map form fields (name, email, phone) to customer_ prefixed names
+        const mappedFormData = {};
+        for (const [key, value] of Object.entries(formDataObject)) {
+            const normalizedKey = key.toLowerCase().trim();
+            const targetField = MAP_FORM_FIELDS[normalizedKey];
+
+            if (!targetField) continue;
+
+            if (!value || !value.trim()) continue;
+
+            if (mappedFormData[targetField]) continue;
+
+            mappedFormData[targetField] = value.trim();
+        }
+        
+        trackOptIn('opt_in', {
+            form_action: form.action,
+            form_method: form.method,
+            form_name: form.name || form.id,
+            ...mappedFormData
+        });
+    }
+
+    function setupFormTracking() {
+        if (config.eventSourceType === 'checkout_page') {
+            return;
+        }
+
+        document.addEventListener('submit', function (event) {
+            let form = event.target;
+            while (form && form.tagName !== 'FORM') {
+                form = form.parentElement;
+            }
+            
+            if (form && form.tagName === 'FORM') {
+                trackFormSubmission(form);
+            }
+        });
+
+        const forms = document.querySelectorAll('form');
+        forms.forEach(form => {
+            const submitButtons = form.querySelectorAll('input[type="submit"], button[type="submit"], button:not([type])');
+            submitButtons.forEach(button => {
+                button.addEventListener('click', function() {
+                    setTimeout(() => {
+                        if (form.checkValidity && form.checkValidity()) {
+                            trackFormSubmission(form);
+                        }
+                    }, 100);
+                });
+            });
+        });
+    }
+
+    // Iframe Tracking
+    function setupIframeTracking() {
+        if (isInIframe) return;
+
+        function updateIframeSrcs() {
+            const iframes = document.querySelectorAll('iframe:not([data-params-added])');
+            for (const iframe of iframes) {
+                if (!iframe.src) continue;
+
+                try {
+                    const url = new URL(iframe.src);
+                    const sourceUrl = window.location.origin + window.location.pathname;
+                    url.searchParams.set('parent_source_type', config.eventSourceType);
+                    url.searchParams.set('parent_pixel', config.pixel);
+                    url.searchParams.set('source_url', sourceUrl);
+                    url.searchParams.set('parent_page_title', encodeURIComponent(document.title));
+                    
+                    const utmParams = getUTMParams();
+                    for (const [key, value] of Object.entries(utmParams)) {
+                        url.searchParams.set(`parent_${key}`, value);
+                    }
+                    
+                    if (document.referrer) {
+                        url.searchParams.set('parent_referrer', document.referrer);
+                    }
+                    
+                    iframe.src = url.toString();
+                    iframe.setAttribute('data-params-added', 'true');
+
+                    const onIframeLoad = () => {
+                        sendParentContext(iframe.contentWindow);
+                        iframe.removeEventListener('load', onIframeLoad);
+                    };
+
+                    iframe.addEventListener('load', onIframeLoad);
+                } catch {}
+            }
+        }
+
+        // Debounce MutationObserver calls
+        const observer = new MutationObserver(() => {
+            clearTimeout(observer._timer);
+            observer._timer = setTimeout(() => {
+                updateIframeSrcs();
+                broadcastParentContextToIframes();
+            }, 200);
+        });
+
+        observer.observe(document.body, { childList: true, subtree: true });
+        updateIframeSrcs();
+        broadcastParentContextToIframes();
+    }
+
+    function setupPaymentFormTracking() {
+        if (config.eventSourceType !== 'checkout_page') return;
+        
+        function injectTrackingUuidField(form) {
+            if (form.querySelector('input[name="tracking_event_uuid"]')) return;
+            
+            const input = document.createElement('input');
+            input.type = 'hidden';
+            input.name = 'tracking_event_uuid';
+            input.value = '';
+            input.id = 'tracking_event_uuid_' + Date.now();
+            form.appendChild(input);
+        }
+        
+        // Inject into payment form
+        const paymentForm = document.getElementById('paymentForm');
+        if (paymentForm) {
+            injectTrackingUuidField(paymentForm);
+        }
+        
+        // Watch for dynamically added payment form
+        const observer = new MutationObserver(function(mutations) {
+            mutations.forEach(function(mutation) {
+                mutation.addedNodes.forEach(function(node) {
+                    if (node.nodeType === 1) { // Element node
+                        if (node.id === 'paymentForm' && node.tagName === 'FORM') {
+                            injectTrackingUuidField(node);
+                        } else {
+                            const paymentForm = node.querySelector && node.querySelector('#paymentForm');
+                            if (paymentForm && paymentForm.tagName === 'FORM') {
+                                injectTrackingUuidField(paymentForm);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true
+        });
+    }
+
+    function initializeTracking() {
+        if (isBot() || (config.respectDNT && isDoNotTrack())) return;
+
+        if (isInIframe) {
+            const parentContext = getParentContext();
+            if (parentContext) {
+                config.parentContext = parentContext;
+                config.eventSourceType = parentContext.source_type;
+                config.pixel = parentContext.pixel;
+                if (parentContext.source_url) {
+                    config.sourceUrl = parentContext.source_url;
+                }
+
+                if (parentContext.utm_params) {
+                    parentUtmSnapshot = { ...parentContext.utm_params };
+                }
+            } else {
+                startParentContextRequest();
+            }
+        }
+
+        trackPageView();
+        setupFormTracking();
+        setupIframeTracking();
+        if (!isInIframe) {
+            broadcastParentContextToIframes();
+        }
+        setupPaymentFormTracking();
+
+        window.tracking = Object.freeze({
+            trackPageView,
+            trackOptIn,
+            trackFormSubmission,
+            getSessionId: () => sessionId,
+            getVisitorId: () => visitorId,
+            getTrackingEventUuid: () => {
+                if (config.eventSourceType === 'checkout_page') {
+                    const paymentForm = document.getElementById('paymentForm');
+                    if (paymentForm) {
+                        const uuidField = paymentForm.querySelector('input[name="tracking_event_uuid"]');
+                        return uuidField ? uuidField.value : '';
+                    }
+                }
+                return '';
+            }
+        });
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initializeTracking);
+    } else {
+        initializeTracking();
+    }
+})();
